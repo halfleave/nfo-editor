@@ -4,7 +4,7 @@
 /* v453：脚本版本号。页面（nfo-editor-ios.html）里也有一个同值的 __PAGE_VER，
    两边不一致就说明「新页面配到了缓存里的旧脚本」——那是会把人卡在启动页的死法，
    由页面里的自愈逻辑清掉离线缓存重载一次。 */
-window.__SCRIPT_VER = '538';
+window.__SCRIPT_VER = '539';
 
 var currentPage = '';
 var detailReturnPage = 'home';   // v501：从哪个页进的详情页，返回就回哪个（日历页专用，其余仍回首页）
@@ -16062,34 +16062,10 @@ function bootApp(){
     if (home && home.classList.contains('active')) renderOverview();
   }, 60000);
   loadPresets().then(function(){ renderCountryChips(); renderGenreChips(); }).catch(function(){});
-  initNativeSelects();
-  initDetailScrollOverlay();
-  syncAllSelectDisplays();
-  populateSettingSelects();
-  updateSubtitleBtn();
 
-  // ② 加载本地配置（异步，可并行）
+  // ② 只读「首屏必需」配置（都是本地 IndexedDB，毫秒级）；2.5 秒兜底防单项卡死
   setSplashStep('正在加载配置…');
-  var settingsReady = Promise.all([
-    getTMDBKey().then(function(k){ state.apiKey = k || ''; }).catch(function(){}),
-    getThemeColor().then(function(c){
-      if (c) applyThemeColor(c, false);
-    }).catch(function(){}),
-    getAutoClearMode().then(function(m){ state.autoClear = m || '3d'; updateAutoClearDisplay(); setSelectValue('autoClearSelect', state.autoClear); clearExpiredFilms(); }).catch(function(){}),
-    getAppearance().then(function(m){ state.appearance = (m === 'dark' || m === 'light' || m === 'auto') ? m : 'auto'; updateAppearanceDisplay(); setSelectValue('appearanceSelect', state.appearance); applyAppearance(state.appearance); }).catch(function(){}),
-    getActivationCode().then(function(c){ state.activationCode = c || ''; updateActivationStatus(); }).catch(function(){}),
-    getTier().then(function(t){ state.tier = t || ''; updateActivationStatus(); }).catch(function(){}),
-    getMagnetConfig().then(function(cfg){
-      if (cfg && cfg.worker) state.magnetWorker = cfg.worker;
-    }).catch(function(){}),
-    /* 之前登录过 115 → 启动即后台自检 Cookie（结果写入设置页状态行；失效才 toast） */
-    ensure115Cookie().then(function(c){ if (c) verify115(true); }).catch(function(){}),
-    getTranslateConfig().then(function(c){
-      state.translateBaseUrl = c.baseUrl || ''; state.translateApiKey = c.apiKey || ''; state.translateModel = c.model || '';
-    }).catch(function(){}),
-    getAdultLoadingPhrases().then(function(list){ currentAdultPhrases = list; }).catch(function(){}),
-    /* v446：里模式「不显示 AV 封面」开关状态（要在 renderOverview 之前读到，首屏才能直接出占位） */
-    getAvCoverMask().then(function(v){ state.avCoverMask = !!v; syncAvCoverMaskSwitch(); }).catch(function(){}),
+  var firstPaint = Promise.all([
     getThemeHidden().then(function(h){
       state.themeHidden = !!h;
       if (!state.themeHidden){
@@ -16104,39 +16080,63 @@ function bootApp(){
       updateSearchPlaceholder();
       syncAdultPhraseRow();
     }).catch(function(){}),
-    /* 方案 A：启动即加载 tbm 磁力库文档，保证后台探针/调度也能找到工具箱磁力任务 */
-    auto115EnsureLibraryDoc().catch(function(){})
+    getAvCoverMask().then(function(v){ state.avCoverMask = !!v; syncAvCoverMaskSwitch(); }).catch(function(){}),
+    getAppearance().then(function(m){
+      state.appearance = (m === 'dark' || m === 'light' || m === 'auto') ? m : 'auto';
+      updateAppearanceDisplay(); setSelectValue('appearanceSelect', state.appearance); applyAppearance(state.appearance);
+    }).catch(function(){}),
+    getThemeColor().then(function(c){ if (c) applyThemeColor(c, false); }).catch(function(){})
   ]);
-  /* v453：配置读取任何一项在真机上挂住（网络/存储卡死）都不能拖住启动页，最多等 5 秒 */
-  var settingsTimeout = new Promise(function(res){ setTimeout(res, 5000); });
-  Promise.race([settingsReady, settingsTimeout]).then(function(){
-    // ②·⑤ 启动即恢复：方案 A 磁力库里上轮遗留的孤儿任务（running 步骤重置后续跑），与 openAuto115Page 里的 auto115Resume 互补
-    auto115ResetOrphanSteps();
-    auto115KickStuck();
-    // ③ 加载影片列表（较重的同步渲染，放到一帧之后做，避免卡住启动页）
-    setSplashStep('正在加载影片…');
-    return new Promise(function(res){
-      requestAnimationFrame(function(){
-        /* v453：同步异常 + Promise 永不 resolve 两种情况都要能落地，
-           否则启动页会一直停在这里（这就是 v452 卡启动页的死法）。 */
-        var done = false;
-        var fin = function(){ if (!done){ done = true; res(); } };
-        setTimeout(fin, 6000);   // 兜底：6 秒还没画完也放行
-        try { Promise.resolve(renderOverview()).then(fin, fin); } catch (e) { fin(); }
-      });
-    });
-  }).then(function(){
-    // ④ 收尾：装配详情/状态/默认页，然后淡出启动页
-    setSplashStep('即将完成…');
-    renderCast();
-    updateState();
+  var firstTimeout = new Promise(function(res){ setTimeout(res, 2500); });
+  Promise.race([firstPaint, firstTimeout]).then(function(){
+    // ③ 首屏配置就绪 → 立刻切页并淡出启动页，不再等全量渲染与其余配置
     switchPage('home');
     switchHomeTab('basic');
     updateOverviewTabVisibility();
-    checkFilmCap(700);
+    updateState();
     enterHome();
     initRubberBand();
-  }).catch(function(){ enterHome(); });
+    // ④ 首页内容放到下一帧：先让启动页淡出动画跑起来，渲染不挡进场
+    requestAnimationFrame(function(){
+      setSplashStep('正在加载影片…');
+      try { Promise.resolve(renderOverview()).catch(function(){}); } catch (e) {}
+    });
+    // ⑤ 其余配置与重活推到后台，避开进场动画（800ms 后启动页已淡出）
+    setTimeout(bootBackgroundTasks, 800);
+  }).catch(function(){
+    // 首屏配置读取异常也不能卡在启动页
+    switchPage('home'); switchHomeTab('basic'); enterHome();
+    requestAnimationFrame(function(){ try { renderOverview(); } catch (e) {} });
+    setTimeout(bootBackgroundTasks, 800);
+  });
+}
+
+/* 启动后的后台任务：逐项独立、失败互不影响；都不挡进场与首屏渲染 */
+function bootBackgroundTasks(){
+  getTMDBKey().then(function(k){ state.apiKey = k || ''; }).catch(function(){});
+  getAutoClearMode().then(function(m){
+    state.autoClear = m || '3d';
+    updateAutoClearDisplay(); setSelectValue('autoClearSelect', state.autoClear);
+    clearExpiredFilms();   // 内部会按需 renderOverview 补刷
+  }).catch(function(){});
+  getActivationCode().then(function(c){ state.activationCode = c || ''; updateActivationStatus(); }).catch(function(){});
+  getTier().then(function(t){ state.tier = t || ''; updateActivationStatus(); }).catch(function(){});
+  getMagnetConfig().then(function(cfg){ if (cfg && cfg.worker) state.magnetWorker = cfg.worker; }).catch(function(){});
+  getTranslateConfig().then(function(c){
+    state.translateBaseUrl = c.baseUrl || ''; state.translateApiKey = c.apiKey || ''; state.translateModel = c.model || '';
+  }).catch(function(){});
+  getAdultLoadingPhrases().then(function(list){ currentAdultPhrases = list; }).catch(function(){});
+  // 之前登录过 115 → 后台自检 Cookie（结果写入设置页状态行；失效才 toast）
+  ensure115Cookie().then(function(c){ if (c) verify115(true); }).catch(function(){});
+  // 磁力库文档就绪后再恢复上轮遗留任务，与 openAuto115Page 里的 auto115Resume 互补
+  function resumeAuto115(){
+    auto115ResetOrphanSteps();
+    auto115KickStuck();
+  }
+  auto115EnsureLibraryDoc().then(resumeAuto115).catch(resumeAuto115);
+  /* v539：启动时的 renderCast() 已移除 —— 它只渲染编辑页的演员卡（当时 state.actors 为空、无意义），
+     真正打开影片/编辑演员时各处会自己调用（fillForm 等），启动不需要它。 */
+  checkFilmCap(700);
 }
 
 // 注册启动：等首屏解析完成再执行重活，确保启动页先被绘制（避免白屏）

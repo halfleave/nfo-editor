@@ -8,9 +8,9 @@
    横滑只写两个变量：--hero-i（按片，百分比）/ --hero-dx（拖动跟手位移），两份 track 一起动。
    每格带自己的 --s-h/--s-s/--s-l，所以拖到一半是「左半屏上一部、右半屏下一部」，不是整屏混色。
    焦点区最多 8 部随机（**永远不含 AV**）；AVideo 行只在里模式出现，标题右侧眼镜 = 隐私封面开关。
-   底色：按影片缓存（内存 + IndexedDB），一进首页就把 8 部全取好并回填到各自的格子。
+   底色：按影片缓存（内存 + IndexedDB），只取当前这一部，其余滑到时按需补取（v539 启动提速）。
    依赖 ui-ios.js 的全局：state / listFilms / escapeHtml / escapeAttr / NfoCore / idbGet / idbPut /
-   DEFAULT_WORKER / detailRatingsHtml / DETAIL_RATINGS_TTL / avCoverMaskHtml / bindOverviewLongPress /
+   detailRatingsHtml / DETAIL_RATINGS_TTL / avCoverMaskHtml / bindOverviewLongPress /
    currentGreetingPhrase（左上胶囊的六字短语）。 */
 (function(){
   'use strict';
@@ -28,7 +28,6 @@
   var ambById = {};          // 影片 id → { url, hsl }：底色按影片缓存（内存 + IndexedDB），滑到就有色，不再现算
   var ambPending = {};       // 同一部片的取样去重（拖动时会被反复问）
   var curAmb = null;         // 当前铺在页面上的底色 [h,s,l]（压暗层 + 还没取到自身色的格子兜底）
-  var scoreTried = {};       // 评分请求去重（会话内）
   var ambCanvas = document.createElement('canvas');
   ambCanvas.width = 24; ambCanvas.height = 36;
 
@@ -308,11 +307,9 @@
     if (dots) dots.innerHTML = list.map(function(_, i){ return '<i data-i="' + i + '"' + (i === heroIdx ? ' class="on"' : '') + '></i>'; }).join('');
     setHeroX(heroIdx);
     applyIdx(heroIdx);
-    /* 一进来就把 8 部的底色全取好（内存/IndexedDB 有就秒回）：左右滑到谁都有色可切，
-       取到的色写回该片自己那一格，拖动时就是两张整屏构图在对推，不再是整屏混色 */
-    list.forEach(function(f){
-      ensureAmb(f).then(function(c){ if (c) setSlideColor(f.id, c); }).catch(function(){});
-    });
+    /* v539：不再一进来就把 8 部全解码取色 —— 那是启动瞬间 8 次 canvas + 图片解码的内存尖峰。
+       当前这一部由上面的 applyIdx(heroIdx) 负责取色；其余滑到时 applyIdx → ensureAmb 按需补取。
+       已缓存进 IndexedDB 的色仍是秒回，只是不再在启动时一次性铺满。 */
   }
 
   function applyIdx(i){
@@ -349,40 +346,18 @@
     var tmdbId = /^\d+$/.test(String(x.tmdbId || '')) ? String(x.tmdbId) : '';
     var rawTitle = String(x.originaltitle || x.title || f.title || '').trim();
     if (!tmdbId && !rawTitle) return;
-    var type = isTvFilm(f) ? 'tv' : 'movie';
     var year = yearOf(f);
-    var key = 'detailRatings:' + f.id + ':' + (tmdbId || (rawTitle + '|' + year));
+    /* v539：首页只读详情页写入的那份评分缓存（与 renderDetailRatings 的 v2 key 完全一致），
+       不再在启动时为焦点区发评分请求。进过详情页的片照样显示，没进过的就不显示——
+       评分请求统一收口到详情页，省掉启动瞬间的网络并发。 */
+    var key = 'detailRatings:v2:' + f.id + ':' + (tmdbId || (rawTitle + '|' + year));
     var stillHere = function(){ return el.isConnected && el.getAttribute('data-fid') === f.id; };
-
     idbGet('kv', key).then(function(v){
       if (v && v.data && (Date.now() - (v.ts || 0)) < DETAIL_RATINGS_TTL){
         var html = detailRatingsHtml(v.data);
         if (html && stillHere()) el.innerHTML = html;
-        return true;
       }
-      return false;
-    }).catch(function(){ return false; }).then(function(hit){
-      if (hit || scoreTried[key]) return;
-      var w = state.magnetWorker || DEFAULT_WORKER;
-      if (!w) return;
-      scoreTried[key] = 1;
-      var url = w.replace(/\/$/, '') + '/scores?type=' + type
-        + (tmdbId ? '&tmdb=' + encodeURIComponent(tmdbId) : '')
-        + '&title=' + encodeURIComponent(rawTitle)
-        + '&year=' + encodeURIComponent(year)
-        + (state.activationCode ? '&code=' + encodeURIComponent(state.activationCode) : '');
-      fetch(url, { cache: 'no-store' }).then(function(r){ return r.json().catch(function(){ return null; }); })
-        .then(function(data){
-          if (!data || !data.ok) return;
-          var html = detailRatingsHtml(data);
-          if (!html) return;
-          if (stillHere()) el.innerHTML = html;
-          var s = data.sources || {};
-          if (s.imdb || s.rottenTomatoes || s.metacritic){
-            idbPut('kv', key, { ts: Date.now(), data: data }).catch(function(){});
-          }
-        }).catch(function(){ scoreTried[key] = 0; });
-    });
+    }).catch(function(){});
   }
 
   /* ================= 三排横滑 ================= */
