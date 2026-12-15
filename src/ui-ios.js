@@ -4,7 +4,7 @@
 /* v453：脚本版本号。页面（nfo-editor-ios.html）里也有一个同值的 __PAGE_VER，
    两边不一致就说明「新页面配到了缓存里的旧脚本」——那是会把人卡在启动页的死法，
    由页面里的自愈逻辑清掉离线缓存重载一次。 */
-window.__SCRIPT_VER = '539';
+window.__SCRIPT_VER = '540';
 
 var currentPage = '';
 var detailReturnPage = 'home';   // v501：从哪个页进的详情页，返回就回哪个（日历页专用，其余仍回首页）
@@ -8910,7 +8910,15 @@ function loadPresets(){
 }
 
 /* —— 影片记录（kv store，key = film:<id>） —— */
-function saveFilm(film){ return idbPut('kv', NfoCore.filmKey(film.id), film); }
+/* v540：影片列表内存缓存。listFilms 原先每次都 idbGetAll('kv') 把整个库（含每部片的 base64
+   封面大图）全量反序列化进内存；首页渲染 / 保存后刷新 / 60 秒定时刷新 / 容量检查都会各来一次，
+   存片多时是继启动之后的第二个卡顿与内存热点。这里缓存首次读到的影片数组，写入时统一失效。
+   返回数组用 slice() 浅拷贝，避免调用方 sort/reverse 污染缓存（元素本身只读，已被就地修改均走 loadFilm→saveFilm）。 */
+var _filmsCache = null;
+function invalidateFilmsCache(){ _filmsCache = null; }
+function saveFilm(film){
+  return idbPut('kv', NfoCore.filmKey(film.id), film).then(function(r){ invalidateFilmsCache(); return r; });
+}
 function loadFilm(id){ return idbGet('kv', NfoCore.filmKey(id)); }
 function deleteFilm(id){
   /* 影片删除时一并清除其 115 自动化记录：否则记录会残留成孤儿（任务列表/已完成项仍能点开、上传 NFO 指向已删影片） */
@@ -8919,12 +8927,15 @@ function deleteFilm(id){
   return Promise.all([
     idbDelete('kv', NfoCore.filmKey(id)),
     idbDelete('kv', auto115Key(id)).catch(function(){}) // 无自动化记录时忽略
-  ]);
+  ]).then(function(r){ invalidateFilmsCache(); return r; });
 }
 function listFilms(){
+  if (_filmsCache) return Promise.resolve(_filmsCache.slice());
   return idbGetAll('kv').then(function(all){
-    return (all || []).filter(function(v){ return v && typeof v === 'object' && v.__type === 'film'; })
+    var films = (all || []).filter(function(v){ return v && typeof v === 'object' && v.__type === 'film'; })
       .sort(function(a,b){ return (b.updatedAt||0) - (a.updatedAt||0); });
+    _filmsCache = films;
+    return films.slice();
   });
 }
 
